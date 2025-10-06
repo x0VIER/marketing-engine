@@ -1,0 +1,244 @@
+version: '3.8'
+
+services:
+  api:
+    build: .
+    container_name: nexus-ai-api
+    restart: always
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=development
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/nexus_ai
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - ./:/app
+      - nexus_data:/app/data
+      - nexus_models:/app/models
+    depends_on:
+      - db
+      - redis
+      - kafka
+    networks:
+      - nexus-ai-network
+    command: ["--mode", "server"]
+
+  worker:
+    build: .
+    container_name: nexus-ai-worker
+    restart: always
+    environment:
+      - ENVIRONMENT=development
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/nexus_ai
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - ./:/app
+      - nexus_data:/app/data
+      - nexus_models:/app/models
+    depends_on:
+      - db
+      - redis
+      - kafka
+    networks:
+      - nexus-ai-network
+    command: ["--mode", "worker"]
+
+  scheduler:
+    build: .
+    container_name: nexus-ai-scheduler
+    restart: always
+    environment:
+      - ENVIRONMENT=development
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/nexus_ai
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    volumes:
+      - ./:/app
+      - nexus_data:/app/data
+      - nexus_models:/app/models
+    depends_on:
+      - db
+      - redis
+    networks:
+      - nexus-ai-network
+    command: ["--mode", "scheduler"]
+
+  db:
+    image: postgres:14
+    container_name: nexus-ai-db
+    restart: always
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=nexus_ai
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - nexus-ai-network
+
+  redis:
+    image: redis:7
+    container_name: nexus-ai-redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - nexus-ai-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.3.0
+    container_name: nexus-ai-kafka
+    restart: always
+    ports:
+      - "9092:9092"
+    environment:
+      - KAFKA_BROKER_ID=1
+      - KAFKA_ZOOKEEPER_CONNECT=zookeeper:2181
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+    depends_on:
+      - zookeeper
+    networks:
+      - nexus-ai-network
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.3.0
+    container_name: nexus-ai-zookeeper
+    restart: always
+    ports:
+      - "2181:2181"
+    environment:
+      - ZOOKEEPER_CLIENT_PORT=2181
+    networks:
+      - nexus-ai-network
+
+  spark-master:
+    image: bitnami/spark:3.4.0
+    container_name: nexus-ai-spark-master
+    restart: always
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    environment:
+      - SPARK_MODE=master
+    networks:
+      - nexus-ai-network
+
+  spark-worker:
+    image: bitnami/spark:3.4.0
+    container_name: nexus-ai-spark-worker
+    restart: always
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_MEMORY=2G
+      - SPARK_WORKER_CORES=2
+    depends_on:
+      - spark-master
+    networks:
+      - nexus-ai-network
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.3.1
+    container_name: nexus-ai-mlflow
+    restart: always
+    ports:
+      - "5000:5000"
+    environment:
+      - MLFLOW_TRACKING_URI=postgresql://postgres:postgres@db:5432/nexus_ai
+      - MLFLOW_S3_ENDPOINT_URL=http://minio:9000
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=minioadmin
+    volumes:
+      - mlflow_data:/mlflow
+    depends_on:
+      - db
+      - minio
+    networks:
+      - nexus-ai-network
+    command: mlflow server --host 0.0.0.0 --backend-store-uri postgresql://postgres:postgres@db:5432/nexus_ai --default-artifact-root s3://mlflow/
+
+  minio:
+    image: minio/minio:RELEASE.2023-04-20T17-56-55Z
+    container_name: nexus-ai-minio
+    restart: always
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    volumes:
+      - minio_data:/data
+    networks:
+      - nexus-ai-network
+    command: server /data --console-address ":9001"
+
+  prometheus:
+    image: prom/prometheus:v2.44.0
+    container_name: nexus-ai-prometheus
+    restart: always
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    networks:
+      - nexus-ai-network
+
+  grafana:
+    image: grafana/grafana:9.5.2
+    container_name: nexus-ai-grafana
+    restart: always
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards
+    depends_on:
+      - prometheus
+    networks:
+      - nexus-ai-network
+
+  jupyter:
+    image: jupyter/datascience-notebook:python-3.9
+    container_name: nexus-ai-jupyter
+    restart: always
+    ports:
+      - "8888:8888"
+    environment:
+      - JUPYTER_ENABLE_LAB=yes
+    volumes:
+      - ./notebooks:/home/jovyan/work
+      - nexus_data:/home/jovyan/data
+    networks:
+      - nexus-ai-network
+    command: start-notebook.sh --NotebookApp.token='' --NotebookApp.password=''
+
+volumes:
+  postgres_data:
+  redis_data:
+  nexus_data:
+  nexus_models:
+  mlflow_data:
+  minio_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  nexus-ai-network:
+    driver: bridge
